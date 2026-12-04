@@ -31,6 +31,9 @@ namespace SmartHdrManager
         public string? BlockedBy { get; init; }                 // "No HDR while OBS is running": the program that blocks HDR
         public bool LaunchHold { get; init; }                   // "Launch with HDR": HDR is held for a game being started
         public string? FollowingLauncher { get; init; }         // a launcher closed: waiting for the game it starts
+        public bool HdrOwnedByApp { get; init; }                // Classic mode: this app turned HDR on (and will switch it back)
+        public string? HandedOffFor { get; init; }              // external HDR toggle: automation stays hands-off for this demand
+        public int CooldownSecondsLeft { get; init; }           // retry cooldown after repeated switch failures (0 = inactive)
     }
 
     /// <summary>One row of the Games tab: a library game (several processes possible) or a single program.</summary>
@@ -1185,6 +1188,12 @@ namespace SmartHdrManager
                 if (_alwaysActive) ExitAlwaysHdr();
                 else RestoreSdrOnExit();
             }
+            else
+            {
+                Log("ERROR", _alwaysActive
+                    ? "Engine thread did not stop within 2 s on exit – Always-HDR profile/SDR restore was skipped (will clean up on next start)."
+                    : "Engine thread did not stop within 2 s on exit – SDR restore was skipped.");
+            }
             lock (Sync) Save();
         }
 
@@ -1408,6 +1417,11 @@ namespace SmartHdrManager
             try { MaintainAlwaysHdr(s, now, mode); }
             catch (Exception ex) { Log("ERROR", $"Always-HDR: {ex.Message}"); }
 
+            long cooldownLeftMs = Math.Max(0, _cooldownUntilMs - now);
+            string? handedOffFor = _handOffDemand != null && mode == HdrOverride.None && !Paused
+                ? (_handOffDemand == "none" ? (_hdrAny ? "desktop" : null) : DescribeDemand(_handOffDemand))
+                : null;
+
             Status = new EngineStatus
             {
                 HdrOn = _hdrAny,
@@ -1426,7 +1440,10 @@ namespace SmartHdrManager
                 Video = _videoActive ? _activeVideoText : null,
                 BlockedBy = _blockedBy,
                 LaunchHold = now < Interlocked.Read(ref _launchHoldUntilMs),
-                FollowingLauncher = _followLauncher
+                FollowingLauncher = _followLauncher,
+                HdrOwnedByApp = _hdrOnByApp,
+                HandedOffFor = handedOffFor,
+                CooldownSecondsLeft = (int)Math.Ceiling(cooldownLeftMs / 1000.0)
             };
             Volatile.Write(ref _videoMenuState, _skippedHwnd != IntPtr.Zero ? 2 : _videoActive ? 1 : 0);
         }
@@ -3916,20 +3933,48 @@ namespace SmartHdrManager
 
         private static int _fileLogWrites;
         private const long MaxLogBytes = 2_000_000;
+        private static readonly System.Text.Encoding Utf8NoBom = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
         public static void WriteFileLog(string line)
         {
-            try
+            byte[] payload = Utf8NoBom.GetBytes($"{DateTime.Now:yyyy-MM-dd} {line}{Environment.NewLine}");
+            lock (FileLogLock)
             {
-                lock (FileLogLock)
+                // The app runs for weeks in the tray: keep the log small (old part goes to log.old.txt)
+                if (++_fileLogWrites % 200 == 0)
                 {
-                    // The app runs for weeks in the tray: keep the log small (old part goes to log.old.txt)
-                    if (++_fileLogWrites % 200 == 0 && File.Exists(LogPath) && new FileInfo(LogPath).Length > MaxLogBytes)
-                        File.Move(LogPath, Path.ChangeExtension(LogPath, ".old.txt"), overwrite: true);
-                    File.AppendAllText(LogPath, $"{DateTime.Now:yyyy-MM-dd} {line}{Environment.NewLine}");
+                    try
+                    {
+                        if (File.Exists(LogPath) && new FileInfo(LogPath).Length > MaxLogBytes)
+                            File.Move(LogPath, Path.ChangeExtension(LogPath, ".old.txt"), overwrite: true);
+                    }
+                    catch { }   // never drop the log line itself if another process holds the file during rotation
+                }
+
+                // Shared append so the tray app and --launch helper processes can log concurrently without sharing violations
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    try
+                    {
+                        using var fs = new FileStream(LogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                        fs.Write(payload, 0, payload.Length);
+                        return;
+                    }
+                    catch (DirectoryNotFoundException)
+                    {
+                        try { Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!); }
+                        catch { return; }
+                    }
+                    catch (IOException) when (attempt < 2)
+                    {
+                        Thread.Sleep(15);
+                    }
+                    catch
+                    {
+                        return;
+                    }
                 }
             }
-            catch { }
         }
 
         /// <summary>Returns log lines added since <paramref name="cursor"/> and advances the cursor.</summary>

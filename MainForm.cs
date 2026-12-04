@@ -1014,6 +1014,8 @@ namespace SmartHdrManager
                     : "until you turn it back";
                 string shortcut = HotkeySettings.Describe(_engine.Read(c => c.HotkeyModifier), 'O');
                 detail = shortcut.Length > 0 ? $"Manual override · {length}  ({shortcut})" : $"Manual override · {length}";
+                if (s.CooldownSecondsLeft > 0)
+                    detail += $" · retry paused ({s.CooldownSecondsLeft} s)";
             }
             else if (s.Paused)
             {
@@ -1022,6 +1024,16 @@ namespace SmartHdrManager
             else if (s.BlockedBy != null)
             {
                 detail = $"HDR blocked – {s.BlockedBy} is running (Apps › Recording & streaming)";
+            }
+            else if (s.CooldownSecondsLeft > 0)
+            {
+                detail = $"HDR switching paused for {s.CooldownSecondsLeft} s after repeated failures";
+            }
+            else if (s.HandedOffFor != null)
+            {
+                detail = s.HandedOffFor == "desktop"
+                    ? "Hands off · HDR changed outside this app (left as it is)"
+                    : $"Hands off for {s.HandedOffFor} · HDR changed outside this app";
             }
             else if (s.LaunchHold)
             {
@@ -1049,9 +1061,10 @@ namespace SmartHdrManager
             }
             else
             {
+                string externalNote = !s.AlwaysHdr && s.HdrOn && !s.HdrOwnedByApp ? " · HDR not turned on by this app" : string.Empty;
                 detail = string.IsNullOrEmpty(s.ActiveProcess)
-                    ? "Waiting …"
-                    : $"Active window: {s.ActiveProcess}{(s.IsFullscreen ? " (fullscreen)" : "")}";
+                    ? (externalNote.Length > 0 ? "HDR left on (not switched on by this app)" : "Waiting …")
+                    : $"Active window: {s.ActiveProcess}{(s.IsFullscreen ? " (fullscreen)" : "")}{externalNote}";
             }
             if (_detailLabel.Text != detail) _detailLabel.Text = detail;
 
